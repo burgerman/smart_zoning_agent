@@ -140,4 +140,4 @@ if st.session_state.query_result:
 
 # Footer
 st.divider()
-st.caption("Powered by Smart Zoning Multi-Agent Orchestrator • 2024")
+st.caption("Powered by Smart Zoning Multi-Agent Orchestrator • 2026")

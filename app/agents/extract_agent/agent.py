@@ -2,8 +2,11 @@ import asyncio
 import os
 import json
 import hashlib
+from typing import Optional
 from google import genai
 from google.genai import types, errors
+from langchain_core.tools import tool
+from deepagents import create_deep_agent
 from dotenv import load_dotenv
 
 from app.crawler.constants import MUNICIPALITIES_SEED
@@ -15,133 +18,158 @@ from app.rag.vector_store import ZoningRAGStore
 load_dotenv()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
-# --- Extraction Agent ---
+# --- Tools for Extraction Agent ---
 
-class ZoningAgent:
-    def __init__(self, model_name: str = "gemini-3.1-flash-lite-preview"):
-        self.client = genai.Client(api_key=GEMINI_API_KEY)
-        self.model_name = model_name
-        self.file_manager = GenAIFileManager(self.client)
-        self.rag_store = ZoningRAGStore()
+@tool
+def download_zoning_pdf(url: str) -> str:
+    """Downloads a municipal zoning PDF from a URL and returns the local file path."""
+    return download_pdf(url)
 
-    def extract_zoning_data(self, file: types.File) -> MunicipalityDocumentExtract:
-        """
-        Uses Gemini to extract structured zoning data from an uploaded file.
-        """
-        prompt = (
-            "Extract: minimum lot sizes, building heights, dwelling unit restrictions, "
-            "parking mandates, permitted housing types, setbacks, and density regulations. "
-            "Return a strict JSON format following the provided schema."
+@tool
+async def upload_zoning_to_genai(local_path: str) -> str:
+    """Uploads a PDF to the Google GenAI File API and returns its resource name."""
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    file_manager = GenAIFileManager(client)
+    genai_file = await file_manager.upload_and_wait(local_path)
+    return genai_file.name
+
+@tool
+def extract_rules_from_file(file_name: str) -> MunicipalityDocumentExtract:
+    """
+    Uses Gemini to extract structured zoning data from an uploaded file resource.
+    Extracts metrics like building height, lot size, and parking requirements.
+    """
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    file = client.files.get(name=file_name)
+    
+    prompt = (
+        "Extract: minimum lot sizes, building heights, dwelling unit restrictions, "
+        "parking mandates, permitted housing types, setbacks, and density regulations. "
+        "Return a strict JSON format following the provided schema."
+    )
+    
+    response = client.models.generate_content(
+        model="gemini-2.5-pro", # Use a Pro model for complex document understanding
+        contents=[
+            types.Part.from_uri(file_uri=file.uri, mime_type=file.mime_type),
+            prompt
+        ],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=MunicipalityDocumentExtract
+        )
+    )
+    return response.parsed
+
+@tool
+def index_extracted_zoning_data(data: MunicipalityDocumentExtract, source_url: str) -> str:
+    """Transforms extracted rules into individual vector documents and stores them in RAG."""
+    rag_store = ZoningRAGStore()
+    
+    ids = []
+    docs = []
+    metadatas = []
+    
+    for rule in data.rules:
+        id_seed = (
+            f"{data.municipality_name}|"
+            f"{rule.geographic_area}|"
+            f"{rule.policy_type}|"
+            f"{rule.metric_value}|"
+            f"{source_url}"
+        ).lower()
+        
+        rule_hash = hashlib.sha256(id_seed.encode()).hexdigest()
+        municipality_slug = data.municipality_name.lower().replace(" ", "_")
+        rule_id = f"{municipality_slug}_{rule.policy_type}_{rule_hash[:16]}"
+        
+        doc_content = (
+            f"Municipality: {data.municipality_name}\n"
+            f"Zone: {rule.geographic_area}\n"
+            f"Policy: {rule.policy_type}\n"
+            f"Restriction: {rule.housing_restriction}\n"
+            f"Value: {rule.metric_value}\n"
+            f"Context: {rule.source_context_quote}"
         )
         
-        print(f"Extracting zoning data from {file.name} using {self.model_name}...")
-        try:
-            response = self.client.models.generate_content(
-                model=self.model_name,
-                contents=[
-                    types.Part.from_uri(file_uri=file.uri, mime_type=file.mime_type),
-                    prompt
-                ],
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=MunicipalityDocumentExtract
-                )
-            )
-            return response.parsed
-        except errors.ClientError as e:
-            if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
-                print(f"CRITICAL: Gemini API Quota Exhausted (429). Stopping process.")
-                raise e # Re-raise to be caught by the main loop
-            raise e
+        metadata = {
+            "municipality": data.municipality_name,
+            "province": data.province,
+            "county_or_region": data.county_or_region,
+            "policy_type": rule.policy_type,
+            "geographic_area": rule.geographic_area,
+            "housing_restriction": rule.housing_restriction,
+            "source_url": source_url
+        }
+        
+        ids.append(rule_id)
+        docs.append(doc_content)
+        metadatas.append(metadata)
+        
+    rag_store.upsert_rules(
+        province=data.province,
+        ids=ids,
+        docs=docs,
+        metadatas=metadatas
+    )
+    return f"Successfully indexed {len(data.rules)} rules for {data.municipality_name}."
+
+@tool
+async def cleanup_extraction_resources(local_path: Optional[str] = None, file_name: Optional[str] = None) -> str:
+    """Deletes temporary local files and GenAI File API resources to save space."""
+    if local_path and os.path.exists(local_path):
+        os.remove(local_path)
+    if file_name:
+        client = genai.Client(api_key=GEMINI_API_KEY)
+        client.files.delete(name=file_name)
+    return "Cleanup completed."
+
+# --- Extraction Agent Class ---
+
+class ZoningAgent:
+    def __init__(self, model_name: str = "google_genai:gemini-2.5-pro"):
+        system_instruction = (
+            "You are a specialized Data Extraction Agent for municipal zoning. "
+            "Your task is to process a PDF from a given URL and index its regulations.\n\n"
+            "MANDATORY SEQUENCE:\n"
+            "1. download_zoning_pdf: Get the file locally.\n"
+            "2. upload_zoning_to_genai: Prepare it for Gemini's deep parsing.\n"
+            "3. extract_rules_from_file: Get the structured JSON data.\n"
+            "4. index_extracted_zoning_data: Store the results for RAG search.\n"
+            "5. cleanup_extraction_resources: ALWAYS delete temporary files and GenAI resources.\n\n"
+            "If any step fails, report the error and ensure cleanup is attempted."
+        )
+
+        self.agent = create_deep_agent(
+            model=model_name,
+            tools=[
+                download_zoning_pdf,
+                upload_zoning_to_genai,
+                extract_rules_from_file,
+                index_extracted_zoning_data,
+                cleanup_extraction_resources
+            ],
+            system_prompt=system_instruction
+        )
 
     async def process_pdf(self, url: str):
         """
-        Full lifecycle: download, upload, extract, index, and cleanup.
+        Orchestrates the full lifecycle using the Deep Agent (Async).
         """
-        local_path = None
-        genai_file = None
+        print(f"Deep Extraction Agent processing: {url}")
+        
+        prompt = f"Please process the zoning PDF at this URL: {url}. Extract and index all zoning rules."
+        
         try:
-            # 1. Ingestion
-            local_path = download_pdf(url)
+            # Use ainvoke for handling asynchronous tool calls
+            result = await self.agent.ainvoke({"messages": [("user", prompt)]})
             
-            # 2. Upload
-            genai_file = await self.file_manager.upload_and_wait(local_path)
-            
-            # 3. Extraction
-            extracted_data = self.extract_zoning_data(genai_file)
-            
-            # 4. Indexing (RAG)
-            self.upsert_extracted_data(extracted_data, url)
-            
-            print(f"Successfully processed {url}")
-            return extracted_data
-            
-        finally:
-            # 5. Cleanup
-            if local_path and os.path.exists(local_path):
-                os.remove(local_path)
-            if genai_file:
-                await self.file_manager.delete_file(genai_file.name)
-
-    def upsert_extracted_data(self, data: MunicipalityDocumentExtract, source_url: str):
-        """
-        Transforms extracted rules into individual vector documents and stores them.
-        """
-        print(f"Indexing {len(data.rules)} rules for {data.municipality_name}, {data.province}...")
-        
-        ids = []
-        docs = []
-        metadatas = []
-        
-        for rule in data.rules:
-            # Create a unique, stable ID based on rule content and source.
-            # Including geographic_area and metric_value ensures uniqueness within the document.
-            # Including source_url ensures different documents don't collide.
-            id_seed = (
-                f"{data.municipality_name}|"
-                f"{rule.geographic_area}|"
-                f"{rule.policy_type}|"
-                f"{rule.metric_value}|"
-                f"{source_url}"
-            ).lower()
-            
-            # Using SHA-256 for better collision resistance
-            rule_hash = hashlib.sha256(id_seed.encode()).hexdigest()
-            
-            # Keep a readable prefix for easier debugging in the database
-            municipality_slug = data.municipality_name.lower().replace(" ", "_")
-            rule_id = f"{municipality_slug}_{rule.policy_type}_{rule_hash[:16]}"
-            
-            # Create a descriptive document string for embedding
-            doc_content = (
-                f"Municipality: {data.municipality_name}\n"
-                f"Zone: {rule.geographic_area}\n"
-                f"Policy: {rule.policy_type}\n"
-                f"Restriction: {rule.housing_restriction}\n"
-                f"Value: {rule.metric_value}\n"
-                f"Context: {rule.source_context_quote}"
-            )
-            
-            metadata = {
-                "municipality": data.municipality_name,
-                "province": data.province,
-                "county_or_region": data.county_or_region,
-                "policy_type": rule.policy_type,
-                "geographic_area": rule.geographic_area,
-                "housing_restriction": rule.housing_restriction,
-                "source_url": source_url
-            }
-            
-            ids.append(rule_id)
-            docs.append(doc_content)
-            metadatas.append(metadata)
-            
-        self.rag_store.upsert_rules(
-            province=data.province,
-            ids=ids,
-            docs=docs,
-            metadatas=metadatas
-        )
+            last_message = result["messages"][-1].content
+            print(f"Agent result: {last_message}")
+            return last_message
+        except Exception as e:
+            print(f"Error during deep agent processing: {e}")
+            raise e
 
 async def main():
     for municipality in MUNICIPALITIES_SEED:
@@ -150,20 +178,13 @@ async def main():
             print(f"No PDF links found for {municipality}.")
             continue
         
-        agent = ZoningAgent(model_name="gemini-3.1-flash-lite-preview")
+        agent = ZoningAgent()
         # For a quick test, we only process the first PDF
         for pdf_url in unique_pdfs[:1]:
             try:
-                data = await agent.process_pdf(pdf_url)
-                print("\n--- Extracted Data ---")
-                print(json.dumps(data.model_dump(), indent=2))
-            except errors.ClientError as e:
-                if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
-                    print(f"Quitting due to API quota exhaustion for: {pdf_url}")
-                    return # Exit the entire script
-                print(f"Skipping PDF due to API error: {e}")
+                await agent.process_pdf(pdf_url)
             except Exception as e:
-                print(f"Error processing PDF {pdf_url}: {e}")
+                print(f"Failed to process {pdf_url}: {e}")
 
 if __name__ == "__main__":
     asyncio.run(main())

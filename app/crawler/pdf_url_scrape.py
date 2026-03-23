@@ -77,7 +77,7 @@ async def rank_and_filter_pdfs(collected_links: list[dict], query_term: str) -> 
     try:
         # Fast-fail mechanism: No retries for 429, immediate fallback.
         response = client.models.generate_content(
-            model="gemini-3.1-flash-lite-preview",
+            model="gemini-2.5-flash",
             contents=prompt,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",

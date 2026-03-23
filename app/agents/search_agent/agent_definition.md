@@ -1,71 +1,44 @@
-# Architecture & Design Specification: Zoning Query AI Agent
+# Architecture & Design Specification: Zoning Query AI Agent (Deep Agent SDK)
 
 ## 1. System Overview
-This agent is designed to answer complex natural language questions about municipal land use policies and zoning regulations. It uses a multi-step workflow:
-1. **Query Parsing:** Extracts structured metadata filters from the user's prompt.
-2. **Hybrid Retrieval:** Queries province-specific ChromaDB collections using combined semantic search and metadata filtering.
-3. **Grounded Generation:** Synthesizes a response using retrieved context, ensuring every claim is backed by a specific reference.
+This agent is designed to answer complex natural language questions about municipal land use policies and zoning regulations. It leverages the **Deep Agents SDK** to manage autonomous planning and hybrid retrieval in a single, unified agentic loop.
 
 ## 2. Core Technologies & Dependencies
 * **Language:** Python 3.12+
-* **LLM SDK:** `google-genai`
+* **LLM SDK:** `langchain-google-genai` & `deepagents`
 * **Models:** 
-    * `gemini-3.1-flash-lite-preview` (Fast query parsing and intent extraction)
-    * `gemini-2.5-flash` (Reasoning and grounded answer synthesis)
+    * `gemini-3.1-pro-preview` (Primary reasoning engine for both analysis and synthesis)
 * **Vector Database:** `chromadb` (Persistent Local Client)
 * **Embeddings:** `gemini-embedding-2-preview` (1536 dimensions)
-* **Validation:** `pydantic` (All schemas defined in `@app/agents/schemas.py`)
+* **Validation:** `pydantic` (All schemas defined in `app/schemas.py`)
 
-## 3. High-Level Data Flow
+## 3. High-Level Data Flow (Unified Agent Loop)
 
-1. **Ingestion Check:** The system identifies the target `province` to select the correct ChromaDB collection (e.g., `ontario_rules`).
-2. **Intent Extraction:** The `QueryAnalyzerAgent` parses the query into a `QueryFilters` object.
-3. **Context Retrieval:** `ZoningRetriever` builds a ChromaDB `where` clause based on `QueryFilters`. 
-4. **Answer Synthesis:** `ZoningAnswerAgent` receives the original query and the retrieved context (documents + metadata).
-5. **Structured Output:** Returns a `ZoningResponse` containing the natural language `answer` and a list of `sources` (municipality, URL, and quote).
+1. **User Query:** User asks a natural language question.
+2. **Autonomous Reasoning:** The Deep Agent analyzes the query to identify required search filters (municipality, province, policy_type).
+3. **Tool Execution:** The agent calls `retrieve_zoning_rules` with the extracted filters.
+4. **Context Retrieval:** `ZoningRetriever` performs a hybrid search against ChromaDB.
+5. **Grounded Synthesis:** The agent synthesizes the final response using the retrieved context, ensuring source grounding.
+6. **Structured Output:** Returns a `ZoningResponse` object.
 
 ---
 
 ## 4. Module & Component Design
 
 ### Package Entry Point (`app/agents/search_agent/__init__.py`)
-**Responsibility:** Export the `ZoningQueryOrchestrator` for high-level use.
+**Responsibility:** Export the `ZoningQueryOrchestrator`.
 
-### Module 1: Query Analyzer (`app/agents/search_agent/analyzer.py`)
-**Responsibility:** Map natural language to structured database filters.
-* **Logic:** Uses `gemini-3.1-flash-lite-preview` with `response_schema=QueryFilters`.
-* **Schema:** `QueryFilters` in `app/agents/schemas.py`.
+### Orchestrator (`app/agents/search_agent/orchestrator.py`)
+**Responsibility:** Coordinates the Deep Agent lifecycle.
+* **Logic:** Uses `create_deep_agent` with Gemini and custom tools.
+* **Tools:** Includes `retrieve_zoning_rules` for RAG access.
 
-### Module 2: Zoning Retriever (`app/agents/search_agent/tools.py`)
-**Responsibility:** Execute hybrid search against `ZoningRAGStore`.
-* **Logic:** 
-    1. Selects collection based on `province`.
-    2. Maps `QueryFilters` to a ChromaDB `where` clause (dictionary).
-    3. Returns a list of grounding context objects.
-
-### Module 3: Answer Agent (`app/agents/search_agent/answerer.py`)
-**Responsibility:** Generate the final grounded response.
-* **Logic:** Uses `gemini-2.5-flash` with a system instruction to strictly follow the retrieved context.
-* **Formatting:** Generates the `answer` in rich **Markdown** (using headers, bolding, bullet points, and tables) to ensure maximum readability in the UI.
-* **Schema:** `ZoningResponse` in `app/agents/schemas.py`.
-
-### Module 4: Orchestrator (`app/agents/search_agent/orchestrator.py`)
-**Responsibility:** Coordinate the multi-step agentic workflow.
-* **Logic:** Executes Analysis -> Retrieval -> Generation sequentially.
+### Zoning Retriever (`app/agents/search_agent/tools.py`)
+**Responsibility:** Low-level interface for ChromaDB.
+* **Logic:** Maps structured filters to ChromaDB `where` clauses and executes vector searches.
 
 ---
 
 ## 5. Error Handling & Strategy
-* **Zero-Results Fallback:** If strict metadata filtering returns no results, the retriever should attempt a "relaxed" search by dropping specific filters (like `geographic_area`) while keeping `municipality` and `policy_type`.
-* **Hallucination Guardrails:** The system prompt for the Answer Agent must explicitly forbid answering from internal knowledge if the RAG context is insufficient.
-
----
-
-## Hard Requirements
--   Validation: use **Pydantic** for schema of data model, all schemas should be defined in `@app/agents/schemas.py`
--   No hardcoded secrets
--   Ensure key steps/processes are well commented against the logic
--   Strictly follow PEP 8 standards for Python code
--   Ensure high cohesion, low coupling
--   Modular, production-style code
--   Ensure well-defined code structure
+* **Zero-Results Fallback:** The `retrieve_zoning_rules` tool includes logic to "relax" search filters if a strict search yields no results.
+* **Hallucination Guardrails:** System instructions strictly forbid the agent from using internal knowledge when RAG context is unavailable.

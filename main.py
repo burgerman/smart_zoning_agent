@@ -36,10 +36,11 @@ rag_store = ZoningRAGStore()
 router = APIRouter(prefix="/api/v1")
 
 @router.post("/zoning-query", response_model=ZoningResponse)
-async def api_zoning_query(request: QueryRequest):
+def api_zoning_query(request: QueryRequest):
     """
     Delegates natural language queries to the ZoningQueryOrchestrator.
     Full multi-agent workflow: Parsing -> Retrieval -> Grounded Synthesis.
+    Runs in a thread pool to avoid blocking the event loop.
     """
     try:
         return orchestrator.run(request.query)

@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 from app.schemas import Source
 
 load_dotenv()
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+GEMINI_API_KEY2 = os.environ.get("GEMINI_API_KEY2")
 
 # --- Storage Configuration (Environment-Based) ---
 CHROMA_DB_PATH = os.environ.get("CHROMA_DB_PATH")
@@ -39,7 +39,7 @@ class ZoningRAGStore:
         Configures the Gemini Embedding function using instance parameters.
         """
         return GoogleGeminiEmbeddingFunction(
-            api_key_env_var="GEMINI_API_KEY",
+            api_key_env_var="GEMINI_API_KEY2",
             model_name=self.embedding_model,
             dimension=self.dimension,
             task_type=task_type
